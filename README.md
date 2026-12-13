@@ -52,25 +52,25 @@ sudo install -m 0755 pcap-subtrace /usr/local/bin/pcap-subtrace
 1. Install **Python 3.6+** and **Wireshark**.
 2. Run directly with Python:
 ```powershell
-python pcap-subtrace -i capture.pcap -q 967722055893 -o subscriber.pcap
+python pcap-subtrace -i capture.pcap -q 123456789012 -o subscriber.pcap
 ```
 
 ## Usage Examples
 
 ```bash
 # Trace MSISDN / IMSI with full multi-protocol correlation
-pcap-subtrace -i capture.pcap -q 967722055893 -o 967722055893.pcap
+pcap-subtrace -i capture.pcap -q 123456789012 -o 123456789012.pcap
 
 # Trace MMS subscriber and keep only MMSE, HTTP, and RADIUS in the output
-pcap-subtrace -i capture.pcap -q 9647509545670 -p mmse,http,radius -o mms_sub.pcap
+pcap-subtrace -i capture.pcap -q 123456789012 -p mmse,http,radius -o mms_sub.pcap
 
 # Trace with date/time window and exclude TCP analysis flags
-pcap-subtrace -i capture.pcap -q 967722055893 \
+pcap-subtrace -i capture.pcap -q 123456789012 \
   --from "2026-12-10 14:00:00" --to "2026-12-10 14:15:00" \
   --exclude-tcp-flags
 
 # Dry run (print generated Wireshark display filter only)
-pcap-subtrace -i capture.pcap -q 967722055893 --dry-run
+pcap-subtrace -i capture.pcap -q 123456789012 --dry-run
 ```
 
 ## Building RPM Packages
