@@ -11,7 +11,7 @@ Smart telecom subscriber PCAP tracer and slicer built on `tshark`.
   - **SS7 / TCAP**: `tcap.otid` / `tcap.dtid` with transitive `tcap.tid` expansion (catches Begin/Continue/End/Abort even when OTID/DTID swap)
   - **MMSE / HTTP**: `mmse.transaction_id`, `mmse.message_id`, and `tcp.stream` expansion across WAP GW hops (includes HTTP `200 OK` / `400 Bad Request` responses)
   - **RADIUS**: `(radius.id && udp.stream)` and `radius.Acct_Session_Id`
-  - **Diameter**: `diameter.Session-Id`
+  - **Diameter**: `diameter.Session-Id` with automatic IMSI (`diameter.User-Name`) expansion across interfaces (e.g. S6c SRI-for-SM Answer -> SGd MT-Forward-Short-Message)
   - **SIP**: `sip.Call-ID`
   - **SMPP**: `smpp.sequence_number`
   - **GTPv1 / GTPv2-C**: `gtp.teid`, `gtpv2.teid`, `gtpv2.seq`
@@ -60,6 +60,10 @@ python pcap-subtrace -i capture.pcap -q 123456789012 -o subscriber.pcap
 ```bash
 # Trace MSISDN / IMSI with full multi-protocol correlation
 pcap-subtrace -i capture.pcap -q 123456789012 -o 123456789012.pcap
+
+# Trace both MSISDN and IMSI at the same time (repeatable -q or comma-separated)
+pcap-subtrace -i capture.pcap -q 123456789012 -q 001010123456789 -o subscriber.pcap
+pcap-subtrace -i capture.pcap -q 123456789012,001010123456789 -o subscriber.pcap
 
 # Trace MMS subscriber and keep only MMSE, HTTP, and RADIUS in the output
 pcap-subtrace -i capture.pcap -q 123456789012 -p mmse,http,radius -o mms_sub.pcap

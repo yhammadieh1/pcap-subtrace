@@ -1,5 +1,5 @@
 Name:           pcap-subtrace
-Version:        1.0.0
+Version:        1.0.1
 Release:        1%{?dist}
 Summary:        Smart telecom subscriber PCAP tracer and slicer using tshark
 License:        MIT
@@ -24,5 +24,8 @@ install -m 0755 %{SOURCE0} %{buildroot}/usr/sbin/pcap-subtrace
 /usr/sbin/pcap-subtrace
 
 %changelog
+* Sun Dec 13 2026 Support <support@localhost> - 1.0.1-1
+- Add multi-query (-q repeatable / comma-separated) and Diameter S6c-to-SGd IMSI correlation
+
 * Sun Dec 13 2026 Support <support@localhost> - 1.0.0-1
 - Initial release of pcap-subtrace

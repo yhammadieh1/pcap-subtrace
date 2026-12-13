@@ -111,23 +111,47 @@ def run_tshark(tshark_bin: str, args: List[str]) -> str:
     return proc.stdout
 
 
-def build_seed_filter(query: str, time_clauses: List[str]) -> str:
-    q = query.strip()
-    digits_only = re.sub(r"[\s\-]", "", q.lstrip("+"))
-    is_numeric = bool(re.fullmatch(r"\d{4,}", digits_only))
+def build_seed_filter(queries: List[str], time_clauses: List[str]) -> str:
+    or_parts: List[str] = []
+    seen_parts: Set[str] = set()
 
-    or_parts = [f'frame contains "{escape_dfilter_str(q)}"']
+    def add_part(part: str) -> None:
+        if part not in seen_parts:
+            seen_parts.add(part)
+            or_parts.append(part)
 
-    if is_numeric:
-        if digits_only != q:
-            or_parts.append(f'frame contains "{digits_only}"')
-        for tbcd_hex in encode_tbcd_hex_patterns(digits_only):
-            or_parts.append(f"frame contains {tbcd_hex}")
+    for raw_q in queries:
+        q = raw_q.strip()
+        if not q:
+            continue
+        digits_only = re.sub(r"[\s\-]", "", q.lstrip("+"))
+        is_numeric = bool(re.fullmatch(r"\d{4,}", digits_only))
+
+        add_part(f'frame contains "{escape_dfilter_str(q)}"')
+
+        if is_numeric:
+            if digits_only != q:
+                add_part(f'frame contains "{digits_only}"')
+            for tbcd_hex in encode_tbcd_hex_patterns(digits_only):
+                add_part(f"frame contains {tbcd_hex}")
 
     seed_expr = "(" + " || ".join(or_parts) + ")" if len(or_parts) > 1 else or_parts[0]
     if time_clauses:
         return f"{seed_expr} && {' && '.join(time_clauses)}"
     return seed_expr
+
+
+def parse_queries(raw_queries: List[str]) -> List[str]:
+    """Flatten repeatable -q/--query values and comma-separated items into a deduplicated list."""
+    result: List[str] = []
+    seen: Set[str] = set()
+    for entry in raw_queries:
+        for item in entry.split(","):
+            val = item.strip()
+            if val and val not in seen:
+                seen.add(val)
+                result.append(val)
+    return result
 
 
 def main() -> None:
@@ -137,7 +161,12 @@ def main() -> None:
     )
     parser.add_argument("-i", "--input", required=True, help="Input .pcap or .pcapng file")
     parser.add_argument("-o", "--output", help="Output sliced PCAP path (default: <input>_sliced.pcap)")
-    parser.add_argument("-q", "--query", default="", help="MSISDN, IMSI, or keyword to trace")
+    parser.add_argument(
+        "-q", "--query",
+        action="append",
+        default=[],
+        help="MSISDN, IMSI, or keyword to trace (repeatable or comma-separated, e.g. -q MSISDN -q IMSI)",
+    )
     parser.add_argument("--from", dest="start_time", help="Start time (epoch or 'YYYY-MM-DD HH:MM:SS')")
     parser.add_argument("--to", dest="end_time", help="End time (epoch or 'YYYY-MM-DD HH:MM:SS')")
     parser.add_argument(
@@ -178,11 +207,11 @@ def main() -> None:
         t_end = parse_timestamp(args.end_time)
         time_clauses.append(f"frame.time_epoch <= {t_end:.6f}")
 
-    query = args.query.strip()
+    queries = parse_queries(args.query)
     core_expr = ""
 
-    if query:
-        seed_filter = build_seed_filter(query, time_clauses)
+    if queries:
+        seed_filter = build_seed_filter(queries, time_clauses)
         fields_out = run_tshark(tshark_bin, [
             "-r", args.input,
             "-Y", seed_filter,
@@ -216,7 +245,7 @@ def main() -> None:
 
         lines = [ln for ln in fields_out.splitlines() if ln.strip()]
         if not lines:
-            sys.stderr.write(f"[info] No seed packets matched query '{query}'.\n")
+            sys.stderr.write(f"[info] No seed packets matched query '{', '.join(queries)}'.\n")
             sys.exit(2)
 
         tcap_tids: Set[str] = set()
@@ -342,6 +371,43 @@ def main() -> None:
                         if new_tids:
                             tcap_tids |= new_tids
                             changed = True
+
+        # Expand Diameter Session-Ids to discover associated IMSIs (e.g. S6c SRI-for-SM Answer -> SGd MT-FSM)
+        if diameter_sids:
+            diam_parts = [f'diameter.Session-Id == "{escape_dfilter_str(s)}"' for s in sorted(diameter_sids)]
+            diam_filter = "diameter && (" + " || ".join(diam_parts) + ")"
+            if time_clauses:
+                diam_filter = f"{diam_filter} && {' && '.join(time_clauses)}"
+            diam_out = run_tshark(tshark_bin, [
+                "-r", args.input,
+                "-Y", diam_filter,
+                "-T", "fields",
+                "-E", "separator=\t",
+                "-E", "occurrence=a",
+                "-e", "diameter.User-Name",
+            ])
+            diam_imsis: Set[str] = set()
+            for dln in diam_out.splitlines():
+                for uname in split_vals(dln):
+                    if re.fullmatch(r"\d{14,15}", uname):
+                        diam_imsis.add(uname)
+            if diam_imsis:
+                imsi_filter = "diameter && (" + " || ".join(
+                    f'diameter.User-Name == "{escape_dfilter_str(imsi)}"' for imsi in sorted(diam_imsis)
+                ) + ")"
+                if time_clauses:
+                    imsi_filter = f"{imsi_filter} && {' && '.join(time_clauses)}"
+                imsi_out = run_tshark(tshark_bin, [
+                    "-r", args.input,
+                    "-Y", imsi_filter,
+                    "-T", "fields",
+                    "-E", "separator=\t",
+                    "-E", "occurrence=a",
+                    "-e", "diameter.Session-Id",
+                ])
+                for iln in imsi_out.splitlines():
+                    for sid in split_vals(iln):
+                        diameter_sids.add(sid)
 
         # Expand MMSE message/transaction hops to include their HTTP/TCP response streams
         if mmse_tids or mmse_mids:
