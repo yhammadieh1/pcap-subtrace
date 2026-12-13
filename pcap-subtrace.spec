@@ -1,0 +1,28 @@
+Name:           pcap-subtrace
+Version:        1.0.0
+Release:        1%{?dist}
+Summary:        Smart telecom subscriber PCAP tracer and slicer using tshark
+License:        MIT
+BuildArch:      noarch
+
+Source0:        pcap-subtrace
+
+Requires:       python3
+Requires:       wireshark-cli
+
+%description
+CLI tool for tracing and slicing PCAP/PCAPNG files by MSISDN, IMSI, TBCD,
+date/time range, protocol filter, transitive TCAP TID expansion, MMSE/HTTP/RADIUS,
+GTPv1/GTPv2, PFCP, S1AP, SCCP, SMPP, Diameter, SIP, DNS, RTP, and !tcp.analysis.flags.
+
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}/usr/sbin
+install -m 0755 %{SOURCE0} %{buildroot}/usr/sbin/pcap-subtrace
+
+%files
+/usr/sbin/pcap-subtrace
+
+%changelog
+* Sun Dec 13 2026 Support <support@localhost> - 1.0.0-1
+- Initial release of pcap-subtrace

@@ -1,0 +1,457 @@
+#!/usr/bin/python3
+"""
+pcap-subtrace - Smart Telecom Subscriber PCAP Tracer & Slicer
+(Python 3.6+ / tshark 2.6+ compatible)
+
+Replicates Smart Auto-Trace (MSISDN/IMSI/TBCD + transitive TCAP TID expansion),
+MMS/MMSE + HTTP + RADIUS, GTPv1/GTPv2, PFCP, S1AP, SCCP, SMPP, Diameter, SIP,
+DNS, RTP, protocol filtering, time-window filtering, and !tcp.analysis.flags exclusion.
+"""
+
+import argparse
+import datetime
+import os
+import re
+import shutil
+import subprocess
+import sys
+from typing import List, Set, Tuple
+
+
+def strip_0x(s: str) -> str:
+    return s[2:] if s.startswith("0x") else s
+
+
+def format_colon_hex(hex_str: str) -> str:
+    clean = re.sub(r"[:\-\s_]", "", strip_0x(hex_str.lower()))
+    if not clean or len(clean) % 2 != 0:
+        return clean
+    return ":".join(clean[i : i + 2] for i in range(0, len(clean), 2))
+
+
+def norm_tid(tid: str) -> str:
+    return re.sub(r"[:\-\s_]", "", strip_0x(tid.lower()))
+
+
+def encode_tbcd_hex_patterns(digits: str) -> List[str]:
+    """Convert digit string (MSISDN/IMSI) into TBCD nibble-swapped colon-hex patterns."""
+    patterns: List[str] = []
+
+    even_len = len(digits) - (len(digits) % 2)
+    if even_len >= 4:
+        b = []
+        for i in range(0, even_len, 2):
+            d1 = ord(digits[i]) - 48
+            d2 = ord(digits[i + 1]) - 48
+            b.append(f"{((d2 & 0x0F) << 4) | (d1 & 0x0F):02x}")
+        patterns.append(":".join(b))
+
+    if len(digits) % 2 == 1 and len(digits) >= 5:
+        padded = digits + "F"
+        b = []
+        for i in range(0, len(padded), 2):
+            d1 = ord(padded[i]) - 48
+            d2 = 0x0F if padded[i + 1] == "F" else ord(padded[i + 1]) - 48
+            b.append(f"{((d2 & 0x0F) << 4) | (d1 & 0x0F):02x}")
+        patterns.append(":".join(b))
+
+    return patterns
+
+
+def parse_timestamp(value: str) -> float:
+    """Parse epoch seconds or datetime string into Unix epoch seconds (Python 3.6 safe)."""
+    val = value.strip()
+    if re.fullmatch(r"\d+(\.\d+)?", val):
+        return float(val)
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%Y-%m-%dT%H:%M:%S.%f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d",
+    ):
+        try:
+            return datetime.datetime.strptime(val, fmt).timestamp()
+        except ValueError:
+            continue
+    raise ValueError(f"Unsupported timestamp format: '{value}'. Use epoch or 'YYYY-MM-DD HH:MM:SS'.")
+
+
+def escape_dfilter_str(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def find_tshark() -> str:
+    path = shutil.which("tshark")
+    if path:
+        return path
+    if os.name == "nt":
+        for candidate in (
+            r"C:\Program Files\Wireshark\tshark.exe",
+            r"C:\Program Files (x86)\Wireshark\tshark.exe",
+        ):
+            if os.path.isfile(candidate):
+                return candidate
+    return ""
+
+
+def run_tshark(tshark_bin: str, args: List[str]) -> str:
+    cmd = [tshark_bin] + args
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(f"[error] tshark failed ({proc.returncode}):\n{proc.stderr}\n")
+        sys.exit(proc.returncode)
+    return proc.stdout
+
+
+def build_seed_filter(query: str, time_clauses: List[str]) -> str:
+    q = query.strip()
+    digits_only = re.sub(r"[\s\-]", "", q.lstrip("+"))
+    is_numeric = bool(re.fullmatch(r"\d{4,}", digits_only))
+
+    or_parts = [f'frame contains "{escape_dfilter_str(q)}"']
+
+    if is_numeric:
+        if digits_only != q:
+            or_parts.append(f'frame contains "{digits_only}"')
+        for tbcd_hex in encode_tbcd_hex_patterns(digits_only):
+            or_parts.append(f"frame contains {tbcd_hex}")
+
+    seed_expr = "(" + " || ".join(or_parts) + ")" if len(or_parts) > 1 else or_parts[0]
+    if time_clauses:
+        return f"{seed_expr} && {' && '.join(time_clauses)}"
+    return seed_expr
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="pcap-subtrace",
+        description="Trace and slice a PCAP by MSISDN/IMSI/keyword, time range, protocols, and correlation keys.",
+    )
+    parser.add_argument("-i", "--input", required=True, help="Input .pcap or .pcapng file")
+    parser.add_argument("-o", "--output", help="Output sliced PCAP path (default: <input>_sliced.pcap)")
+    parser.add_argument("-q", "--query", default="", help="MSISDN, IMSI, or keyword to trace")
+    parser.add_argument("--from", dest="start_time", help="Start time (epoch or 'YYYY-MM-DD HH:MM:SS')")
+    parser.add_argument("--to", dest="end_time", help="End time (epoch or 'YYYY-MM-DD HH:MM:SS')")
+    parser.add_argument(
+        "-p", "--protocols",
+        help="Comma-separated Wireshark protocols to include in output (e.g. radius,mmse,http,diameter)",
+    )
+    parser.add_argument(
+        "--exclude-tcp-flags",
+        action="store_true",
+        help="Exclude TCP analysis flags (!tcp.analysis.flags)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Only print the generated Wireshark display filter without writing output",
+    )
+    args = parser.parse_args()
+
+    tshark_bin = find_tshark()
+    if not tshark_bin:
+        sys.stderr.write("[error] 'tshark' not found in PATH. Install wireshark-cli / tshark / Wireshark.\n")
+        sys.exit(1)
+
+    if not os.path.isfile(args.input):
+        sys.stderr.write(f"[error] Input file not found: {args.input}\n")
+        sys.exit(1)
+
+    output_path = args.output
+    if not output_path:
+        base, ext = os.path.splitext(args.input)
+        output_path = f"{base}_sliced{ext or '.pcap'}"
+
+    time_clauses: List[str] = []
+    if args.start_time:
+        t_start = parse_timestamp(args.start_time)
+        time_clauses.append(f"frame.time_epoch >= {t_start:.6f}")
+    if args.end_time:
+        t_end = parse_timestamp(args.end_time)
+        time_clauses.append(f"frame.time_epoch <= {t_end:.6f}")
+
+    query = args.query.strip()
+    core_expr = ""
+
+    if query:
+        seed_filter = build_seed_filter(query, time_clauses)
+        fields_out = run_tshark(tshark_bin, [
+            "-r", args.input,
+            "-Y", seed_filter,
+            "-T", "fields",
+            "-E", "separator=\t",
+            "-E", "occurrence=a",
+            "-e", "frame.number",
+            "-e", "frame.protocols",
+            "-e", "tcp.stream",
+            "-e", "udp.stream",
+            "-e", "tcap.otid",
+            "-e", "tcap.dtid",
+            "-e", "smpp.sequence_number",
+            "-e", "diameter.Session-Id",
+            "-e", "sip.Call-ID",
+            "-e", "gtp.teid",
+            "-e", "gtpv2.teid",
+            "-e", "gtpv2.seq",
+            "-e", "mmse.transaction_id",
+            "-e", "mmse.message_id",
+            "-e", "radius.id",
+            "-e", "radius.Acct_Session_Id",
+            "-e", "s1ap.MME_UE_S1AP_ID",
+            "-e", "s1ap.ENB_UE_S1AP_ID",
+            "-e", "sccp.slr",
+            "-e", "sccp.dlr",
+            "-e", "pfcp.seid",
+            "-e", "dns.id",
+            "-e", "rtp.ssrc",
+        ])
+
+        lines = [ln for ln in fields_out.splitlines() if ln.strip()]
+        if not lines:
+            sys.stderr.write(f"[info] No seed packets matched query '{query}'.\n")
+            sys.exit(2)
+
+        tcap_tids: Set[str] = set()
+        smpp_seqs: Set[str] = set()
+        diameter_sids: Set[str] = set()
+        sip_cids: Set[str] = set()
+        gtp_teids: Set[str] = set()
+        gtpv2_teids: Set[str] = set()
+        gtpv2_seqs: Set[str] = set()
+        mmse_tids: Set[str] = set()
+        mmse_mids: Set[str] = set()
+        radius_pairs: Set[Tuple[str, str]] = set()
+        radius_acct_sids: Set[str] = set()
+        s1ap_mme_ids: Set[str] = set()
+        s1ap_enb_ids: Set[str] = set()
+        sccp_lrs: Set[str] = set()
+        pfcp_seids: Set[str] = set()
+        dns_pairs: Set[Tuple[str, str, str]] = set()
+        rtp_ssrcs: Set[str] = set()
+        tcp_streams: Set[str] = set()
+        seed_protos: Set[str] = set()
+        fallback_frames: Set[str] = set()
+
+        def split_vals(raw: str) -> List[str]:
+            return [x.strip() for x in raw.split(",") if x.strip()]
+
+        for ln in lines:
+            cols = ln.split("\t")
+            cols += [""] * (23 - len(cols))
+            (
+                frame_no, protos, tcp_s, udp_s,
+                otids, dtids, smpps, diams, sips,
+                gtps, gtpv2_t, gtpv2_sq,
+                mmse_tid, mmse_mid, rad_id, rad_acct,
+                s1_mme, s1_enb, sccp_slr, sccp_dlr,
+                pfcp_s, dns_id, rtp_s,
+            ) = cols[:23]
+            has_key = False
+
+            for raw_tid in (otids + "," + dtids).split(","):
+                nt = norm_tid(raw_tid)
+                if nt:
+                    tcap_tids.add(nt)
+                    has_key = True
+
+            for val, target in (
+                (smpps, smpp_seqs),
+                (diams, diameter_sids),
+                (sips, sip_cids),
+                (gtps, gtp_teids),
+                (gtpv2_t, gtpv2_teids),
+                (gtpv2_sq, gtpv2_seqs),
+                (mmse_tid, mmse_tids),
+                (mmse_mid, mmse_mids),
+                (rad_acct, radius_acct_sids),
+                (s1_mme, s1ap_mme_ids),
+                (s1_enb, s1ap_enb_ids),
+                (sccp_slr, sccp_lrs),
+                (sccp_dlr, sccp_lrs),
+                (pfcp_s, pfcp_seids),
+                (rtp_s, rtp_ssrcs),
+            ):
+                for item in split_vals(val):
+                    target.add(item)
+                    has_key = True
+
+            u_streams = split_vals(udp_s)
+            t_streams = split_vals(tcp_s)
+            u_stream = u_streams[0] if u_streams else ""
+            t_stream = t_streams[0] if t_streams else ""
+
+            for rid in split_vals(rad_id):
+                radius_pairs.add((rid, u_stream))
+                has_key = True
+
+            for did in split_vals(dns_id):
+                dns_pairs.add((did, u_stream, t_stream))
+                has_key = True
+
+            proto_set = set(protos.lower().split(":"))
+            seed_protos.update(
+                p for p in proto_set
+                if p and p not in {"eth", "ethertype", "sll", "ip", "ipv6", "tcp", "udp", "sctp"}
+            )
+            if t_stream and (proto_set & {"http", "mmse", "http2"}):
+                tcp_streams.add(t_stream)
+                has_key = True
+
+            if not has_key and frame_no.strip():
+                fallback_frames.add(frame_no.strip())
+
+        # Transitive TCAP TID expansion (catches Continue/End/Abort packets swapping OTID/DTID)
+        if tcap_tids:
+            tcap_pre = "tcap"
+            if time_clauses:
+                tcap_pre = f"tcap && {' && '.join(time_clauses)}"
+            tcap_out = run_tshark(tshark_bin, [
+                "-r", args.input,
+                "-Y", tcap_pre,
+                "-T", "fields",
+                "-E", "separator=\t",
+                "-E", "occurrence=a",
+                "-e", "tcap.otid",
+                "-e", "tcap.dtid",
+            ])
+            tcap_pairs: List[Tuple[Set[str], Set[str]]] = []
+            for tln in tcap_out.splitlines():
+                if not tln.strip():
+                    continue
+                tcols = tln.split("\t")
+                o_set = {norm_tid(x) for x in tcols[0].split(",") if norm_tid(x)} if len(tcols) > 0 else set()
+                d_set = {norm_tid(x) for x in tcols[1].split(",") if norm_tid(x)} if len(tcols) > 1 else set()
+                if o_set or d_set:
+                    tcap_pairs.append((o_set, d_set))
+
+            changed = True
+            while changed:
+                changed = False
+                for o_set, d_set in tcap_pairs:
+                    combined = o_set | d_set
+                    if combined & tcap_tids:
+                        new_tids = combined - tcap_tids
+                        if new_tids:
+                            tcap_tids |= new_tids
+                            changed = True
+
+        # Expand MMSE message/transaction hops to include their HTTP/TCP response streams
+        if mmse_tids or mmse_mids:
+            mmse_parts = [f'mmse.transaction_id == "{escape_dfilter_str(t)}"' for t in sorted(mmse_tids)]
+            mmse_parts.extend(f'mmse.message_id == "{escape_dfilter_str(m)}"' for m in sorted(mmse_mids))
+            mmse_filter = "mmse && (" + " || ".join(mmse_parts) + ")"
+            if time_clauses:
+                mmse_filter = f"{mmse_filter} && {' && '.join(time_clauses)}"
+            mmse_out = run_tshark(tshark_bin, [
+                "-r", args.input,
+                "-Y", mmse_filter,
+                "-T", "fields",
+                "-e", "tcp.stream",
+            ])
+            for mln in mmse_out.splitlines():
+                for ts in split_vals(mln):
+                    tcp_streams.add(ts)
+
+        or_clauses: List[str] = []
+        for tid in sorted(tcap_tids):
+            or_clauses.append(f"tcap.tid == {format_colon_hex(tid)}")
+        for seq in sorted(smpp_seqs):
+            or_clauses.append(f"smpp.sequence_number == {seq}")
+        for sid in sorted(diameter_sids):
+            or_clauses.append(f'diameter.Session-Id == "{escape_dfilter_str(sid)}"')
+        for cid in sorted(sip_cids):
+            or_clauses.append(f'sip.Call-ID == "{escape_dfilter_str(cid)}"')
+        for teid in sorted(gtp_teids):
+            or_clauses.append(f"gtp.teid == {teid}")
+        for teid in sorted(gtpv2_teids):
+            or_clauses.append(f"gtpv2.teid == {teid}")
+        for seq in sorted(gtpv2_seqs):
+            or_clauses.append(f"gtpv2.seq == {seq}")
+        for mtid in sorted(mmse_tids):
+            or_clauses.append(f'mmse.transaction_id == "{escape_dfilter_str(mtid)}"')
+        for mmid in sorted(mmse_mids):
+            or_clauses.append(f'mmse.message_id == "{escape_dfilter_str(mmid)}"')
+        for rid, ustream in sorted(radius_pairs):
+            if ustream:
+                or_clauses.append(f"(radius.id == {rid} && udp.stream == {ustream})")
+            else:
+                or_clauses.append(f"radius.id == {rid}")
+        for rsid in sorted(radius_acct_sids):
+            or_clauses.append(f'radius.Acct_Session_Id == "{escape_dfilter_str(rsid)}"')
+        for mid in sorted(s1ap_mme_ids):
+            or_clauses.append(f"s1ap.MME_UE_S1AP_ID == {mid}")
+        for eid in sorted(s1ap_enb_ids):
+            or_clauses.append(f"s1ap.ENB_UE_S1AP_ID == {eid}")
+        for lr in sorted(sccp_lrs):
+            or_clauses.append(f"(sccp.slr == {lr} || sccp.dlr == {lr})")
+        for seid in sorted(pfcp_seids):
+            or_clauses.append(f"pfcp.seid == {seid}")
+        for did, ustream, tstream in sorted(dns_pairs):
+            if ustream:
+                or_clauses.append(f"(dns.id == {did} && udp.stream == {ustream})")
+            elif tstream:
+                or_clauses.append(f"(dns.id == {did} && tcp.stream == {tstream})")
+            else:
+                or_clauses.append(f"dns.id == {did}")
+        for ssrc in sorted(rtp_ssrcs):
+            or_clauses.append(f"rtp.ssrc == {ssrc}")
+        for tstream in sorted(tcp_streams, key=lambda x: int(x) if x.isdigit() else 0):
+            or_clauses.append(f"tcp.stream == {tstream}")
+        for fn in sorted(fallback_frames, key=lambda x: int(x) if x.isdigit() else 0):
+            or_clauses.append(f"frame.number == {fn}")
+
+        core_expr = "(" + " || ".join(or_clauses) + ")" if len(or_clauses) > 1 else (or_clauses[0] if or_clauses else "")
+        print(
+            f"[info] Seeds: {len(lines)} | Protocols: {','.join(sorted(seed_protos)) or 'transport-only'} | "
+            f"TCAP: {len(tcap_tids)} | SMPP: {len(smpp_seqs)} | "
+            f"Diameter: {len(diameter_sids)} | SIP: {len(sip_cids)} | GTPv1: {len(gtp_teids)} | "
+            f"GTPv2: {len(gtpv2_teids) + len(gtpv2_seqs)} | MMSE: {len(mmse_tids) + len(mmse_mids)} | "
+            f"RADIUS: {len(radius_pairs) + len(radius_acct_sids)} | HTTP/TCP: {len(tcp_streams)} | "
+            f"S1AP/SCCP/PFCP/DNS/RTP: {len(s1ap_mme_ids) + len(s1ap_enb_ids) + len(sccp_lrs) + len(pfcp_seids) + len(dns_pairs) + len(rtp_ssrcs)} | "
+            f"Fallback: {len(fallback_frames)}"
+        )
+
+    final_parts: List[str] = []
+    if core_expr:
+        final_parts.append(core_expr)
+    if args.protocols:
+        proto_filters: List[str] = []
+        for p in args.protocols.split(","):
+            p = p.strip().lower()
+            if not p:
+                continue
+            if not re.fullmatch(r"[a-z0-9_.\-]+", p):
+                sys.stderr.write(f"[error] Invalid protocol name: '{p}'\n")
+                sys.exit(1)
+            proto_filters.append(p)
+        if proto_filters:
+            proto_expr = "(" + " || ".join(proto_filters) + ")" if len(proto_filters) > 1 else proto_filters[0]
+            final_parts.append(proto_expr)
+    final_parts.extend(time_clauses)
+    if args.exclude_tcp_flags:
+        final_parts.append("!tcp.analysis.flags")
+
+    final_filter = " && ".join(final_parts)
+    print(f"[filter] {final_filter or '<none (full copy)>'}")
+
+    if args.dry_run:
+        return
+
+    slice_cmd = ["-r", args.input, "-w", output_path]
+    if final_filter:
+        slice_cmd.extend(["-Y", final_filter])
+
+    run_tshark(tshark_bin, slice_cmd)
+    print(f"[done] Sliced PCAP written to: {output_path}")
+
+
+if __name__ == "__main__":
+    main()

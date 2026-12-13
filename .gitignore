@@ -1,0 +1,16 @@
+# Captures & sensitive trace dumps
+*.pcap
+*.pcapng
+*.cap
+*.txt
+
+# RPM build artifacts
+*.rpm
+rpmbuild/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
