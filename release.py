@@ -129,6 +129,7 @@ def main() -> int:
     parser.add_argument("-m", "--message", help="Short changelog / release summary")
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without modifying files or pushing")
     parser.add_argument("--no-push", action="store_true", help="Commit and tag locally without pushing to origin")
+    parser.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     args = parser.parse_args()
 
     print("=== pcap-subtrace Guided Release ===\n")
@@ -204,10 +205,11 @@ def main() -> int:
     print("\n[4/5] Git diff summary:")
     run(["git", "diff", "--stat"])
 
-    confirm = input(f"\nCommit, create tag '{tag_name}', and {'keep local (--no-push)' if args.no_push else 'push to origin'}? [y/N]: ").strip().lower()
-    if confirm not in ("y", "yes"):
-        print("Aborted before git commit/tag/push. File edits were kept.")
-        return 0
+    if not args.yes:
+        confirm = input(f"\nCommit, create tag '{tag_name}', and {'keep local (--no-push)' if args.no_push else 'push to origin'}? [y/N]: ").strip().lower()
+        if confirm not in ("y", "yes"):
+            print("Aborted before git commit/tag/push. File edits were kept.")
+            return 0
 
     print("\n[5/5] Committing, tagging, and pushing...")
     run(["git", "add", "-A"])
