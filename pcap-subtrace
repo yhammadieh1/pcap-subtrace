@@ -226,6 +226,7 @@ def main() -> None:
             "-e", "tcap.dtid",
             "-e", "smpp.sequence_number",
             "-e", "diameter.Session-Id",
+            "-e", "diameter.endtoendid",
             "-e", "sip.Call-ID",
             "-e", "gtp.teid",
             "-e", "gtpv2.teid",
@@ -251,6 +252,7 @@ def main() -> None:
         tcap_tids: Set[str] = set()
         smpp_seqs: Set[str] = set()
         diameter_sids: Set[str] = set()
+        diameter_e2es: Set[str] = set()
         sip_cids: Set[str] = set()
         gtp_teids: Set[str] = set()
         gtpv2_teids: Set[str] = set()
@@ -274,15 +276,15 @@ def main() -> None:
 
         for ln in lines:
             cols = ln.split("\t")
-            cols += [""] * (23 - len(cols))
+            cols += [""] * (24 - len(cols))
             (
                 frame_no, protos, tcp_s, udp_s,
-                otids, dtids, smpps, diams, sips,
+                otids, dtids, smpps, diams, diam_e2es, sips,
                 gtps, gtpv2_t, gtpv2_sq,
                 mmse_tid, mmse_mid, rad_id, rad_acct,
                 s1_mme, s1_enb, sccp_slr, sccp_dlr,
                 pfcp_s, dns_id, rtp_s,
-            ) = cols[:23]
+            ) = cols[:24]
             has_key = False
 
             for raw_tid in (otids + "," + dtids).split(","):
@@ -294,6 +296,7 @@ def main() -> None:
             for val, target in (
                 (smpps, smpp_seqs),
                 (diams, diameter_sids),
+                (diam_e2es, diameter_e2es),
                 (sips, sip_cids),
                 (gtps, gtp_teids),
                 (gtpv2_t, gtpv2_teids),
@@ -373,6 +376,7 @@ def main() -> None:
                             changed = True
 
         # Expand Diameter Session-Ids to discover associated IMSIs (e.g. S6c SRI-for-SM Answer -> SGd MT-FSM)
+        # and collect End-to-End Identifiers so RFC 6733 E=1 Error Answers without Session-Id are also captured
         if diameter_sids:
             diam_parts = [f'diameter.Session-Id == "{escape_dfilter_str(s)}"' for s in sorted(diameter_sids)]
             diam_filter = "diameter && (" + " || ".join(diam_parts) + ")"
@@ -385,12 +389,18 @@ def main() -> None:
                 "-E", "separator=\t",
                 "-E", "occurrence=a",
                 "-e", "diameter.User-Name",
+                "-e", "diameter.endtoendid",
             ])
             diam_imsis: Set[str] = set()
             for dln in diam_out.splitlines():
-                for uname in split_vals(dln):
-                    if re.fullmatch(r"\d{14,15}", uname):
-                        diam_imsis.add(uname)
+                dcols = dln.split("\t")
+                if len(dcols) > 0:
+                    for uname in split_vals(dcols[0]):
+                        if re.fullmatch(r"\d{14,15}", uname):
+                            diam_imsis.add(uname)
+                if len(dcols) > 1:
+                    for e2e in split_vals(dcols[1]):
+                        diameter_e2es.add(e2e)
             if diam_imsis:
                 imsi_filter = "diameter && (" + " || ".join(
                     f'diameter.User-Name == "{escape_dfilter_str(imsi)}"' for imsi in sorted(diam_imsis)
@@ -404,10 +414,16 @@ def main() -> None:
                     "-E", "separator=\t",
                     "-E", "occurrence=a",
                     "-e", "diameter.Session-Id",
+                    "-e", "diameter.endtoendid",
                 ])
                 for iln in imsi_out.splitlines():
-                    for sid in split_vals(iln):
-                        diameter_sids.add(sid)
+                    icols = iln.split("\t")
+                    if len(icols) > 0:
+                        for sid in split_vals(icols[0]):
+                            diameter_sids.add(sid)
+                    if len(icols) > 1:
+                        for e2e in split_vals(icols[1]):
+                            diameter_e2es.add(e2e)
 
         # Expand MMSE message/transaction hops to include their HTTP/TCP response streams
         if mmse_tids or mmse_mids:
@@ -433,6 +449,8 @@ def main() -> None:
             or_clauses.append(f"smpp.sequence_number == {seq}")
         for sid in sorted(diameter_sids):
             or_clauses.append(f'diameter.Session-Id == "{escape_dfilter_str(sid)}"')
+        for e2e in sorted(diameter_e2es):
+            or_clauses.append(f"diameter.endtoendid == {e2e}")
         for cid in sorted(sip_cids):
             or_clauses.append(f'sip.Call-ID == "{escape_dfilter_str(cid)}"')
         for teid in sorted(gtp_teids):
@@ -478,7 +496,7 @@ def main() -> None:
         print(
             f"[info] Seeds: {len(lines)} | Protocols: {','.join(sorted(seed_protos)) or 'transport-only'} | "
             f"TCAP: {len(tcap_tids)} | SMPP: {len(smpp_seqs)} | "
-            f"Diameter: {len(diameter_sids)} | SIP: {len(sip_cids)} | GTPv1: {len(gtp_teids)} | "
+            f"Diameter: {len(diameter_sids)} (E2E: {len(diameter_e2es)}) | SIP: {len(sip_cids)} | GTPv1: {len(gtp_teids)} | "
             f"GTPv2: {len(gtpv2_teids) + len(gtpv2_seqs)} | MMSE: {len(mmse_tids) + len(mmse_mids)} | "
             f"RADIUS: {len(radius_pairs) + len(radius_acct_sids)} | HTTP/TCP: {len(tcp_streams)} | "
             f"S1AP/SCCP/PFCP/DNS/RTP: {len(s1ap_mme_ids) + len(s1ap_enb_ids) + len(sccp_lrs) + len(pfcp_seids) + len(dns_pairs) + len(rtp_ssrcs)} | "

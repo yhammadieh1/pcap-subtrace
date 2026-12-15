@@ -33,14 +33,14 @@ rpmbuild -bb ~/rpmbuild/SPECS/pcap-subtrace.spec
 
 The output file will be:
 ```text
-~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.1-1.el8.noarch.rpm
+~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.2-1.el8.noarch.rpm
 ```
 
 Verify metadata, contents, and dependencies:
 ```bash
-rpm -qip ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.1-1.el8.noarch.rpm
-rpm -qlp ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.1-1.el8.noarch.rpm
-rpm -qpR ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.1-1.el8.noarch.rpm
+rpm -qip ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.2-1.el8.noarch.rpm
+rpm -qlp ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.2-1.el8.noarch.rpm
+rpm -qpR ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.2-1.el8.noarch.rpm
 ```
 
 ---
@@ -49,15 +49,15 @@ rpm -qpR ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.1-1.el8.noarch.rpm
 
 ### Online (repos enabled)
 ```bash
-sudo dnf install -y ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.1-1.el8.noarch.rpm
+sudo dnf install -y ~/rpmbuild/RPMS/noarch/pcap-subtrace-1.0.2-1.el8.noarch.rpm
 ```
 
 ### Offline / Air-Gapped
 If `wireshark-cli` is already installed:
 ```bash
-sudo dnf install -y --disablerepo="*" ./pcap-subtrace-1.0.1-1.el8.noarch.rpm
+sudo dnf install -y --disablerepo="*" ./pcap-subtrace-1.0.2-1.el8.noarch.rpm
 ```
 Or install together with `wireshark-cli` and its dependencies in one command:
 ```bash
-sudo dnf install -y --disablerepo="*" ./pcap-subtrace-1.0.1-1.el8.noarch.rpm ./wireshark-cli-*.rpm ./libsmi-*.rpm
+sudo dnf install -y --disablerepo="*" ./pcap-subtrace-1.0.2-1.el8.noarch.rpm ./wireshark-cli-*.rpm ./libsmi-*.rpm
 ```
