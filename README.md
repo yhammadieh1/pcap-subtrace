@@ -23,6 +23,8 @@ Smart telecom subscriber PCAP tracer and slicer built on `tshark`.
 - **Output protocol filtering (`-p` / `--protocols`)**: Restrict the output PCAP to specific Wireshark protocols (e.g. `mmse,http,radius`).
 - **Time-window filtering (`--from` / `--to`)**: Supports Unix epoch or `YYYY-MM-DD HH:MM:SS` timestamps.
 - **TCP noise removal (`--exclude-tcp-flags`)**: Appends `!tcp.analysis.flags`.
+- **Saved multipath PCAP discovery (`--add-path`, `--path`, `-R`/`--recursive`, `--date`)**: Store multiple input PCAP directories and automatically find the capture whose modification time (`mtime >= date`) is nearest to the last message date.
+- **Compressed archive support (`.gz`, `.tar.gz`, `.tgz`)**: Automatically stream-decompresses `.pcap.gz`/`.pcapng.gz` and extracts the nearest matching PCAP from `.tar.gz`/`.tgz` archives into a temporary workspace without modifying the originals.
 - **Dry-run mode (`--dry-run`)**: Prints the generated Wireshark display filter without writing an output file.
 - **Broad compatibility**: Python 3.6+ and `tshark` 2.6+ (works out of the box on RHEL/Rocky/AlmaLinux 8 & 9, Ubuntu/Debian, and Windows).
 
@@ -75,6 +77,19 @@ pcap-subtrace -i capture.pcap -q 123456789012 \
 
 # Dry run (print generated Wireshark display filter only)
 pcap-subtrace -i capture.pcap -q 123456789012 --dry-run
+
+# Save multiple input PCAP directories for future runs
+pcap-subtrace --add-path /var/log/traces/smsc --add-path /var/log/traces/diameter
+pcap-subtrace --list-paths
+
+# Auto-discover nearest PCAP (mtime >= last message date) across saved paths (recursively)
+pcap-subtrace --date "2026-12-15 15:56:23" -q 123456789012 -R
+
+# Interactive auto-discovery (prompts for date and MSISDN/IMSI)
+pcap-subtrace
+
+# Slice directly from a compressed .gz or .tar.gz archive
+pcap-subtrace -i capture_20261215.tar.gz --date "2026-12-15 15:56:23" -q 123456789012
 ```
 
 ## Building RPM Packages

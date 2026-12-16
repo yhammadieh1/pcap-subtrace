@@ -10,12 +10,21 @@ DNS, RTP, protocol filtering, time-window filtering, and !tcp.analysis.flags exc
 
 import argparse
 import datetime
+import gzip
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-from typing import List, Set, Tuple
+import tarfile
+import tempfile
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+PCAP_EXTS = (".pcap", ".pcapng", ".cap")
+GZ_PCAP_EXTS = (".pcap.gz", ".pcapng.gz", ".cap.gz")
+TAR_GZ_EXTS = (".tar.gz", ".tgz")
 
 
 def strip_0x(s: str) -> str:
@@ -154,66 +163,380 @@ def parse_queries(raw_queries: List[str]) -> List[str]:
     return result
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        prog="pcap-subtrace",
-        description="Trace and slice a PCAP by MSISDN/IMSI/keyword, time range, protocols, and correlation keys.",
-    )
-    parser.add_argument("-i", "--input", required=True, help="Input .pcap or .pcapng file")
-    parser.add_argument("-o", "--output", help="Output sliced PCAP path (default: <input>_sliced.pcap)")
-    parser.add_argument(
-        "-q", "--query",
-        action="append",
-        default=[],
-        help="MSISDN, IMSI, or keyword to trace (repeatable or comma-separated, e.g. -q MSISDN -q IMSI)",
-    )
-    parser.add_argument("--from", dest="start_time", help="Start time (epoch or 'YYYY-MM-DD HH:MM:SS')")
-    parser.add_argument("--to", dest="end_time", help="End time (epoch or 'YYYY-MM-DD HH:MM:SS')")
-    parser.add_argument(
-        "-p", "--protocols",
-        help="Comma-separated Wireshark protocols to include in output (e.g. radius,mmse,http,diameter)",
-    )
-    parser.add_argument(
-        "--exclude-tcp-flags",
-        action="store_true",
-        help="Exclude TCP analysis flags (!tcp.analysis.flags)",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Only print the generated Wireshark display filter without writing output",
-    )
-    args = parser.parse_args()
+def get_default_config_path() -> str:
+    """Return the platform-appropriate path for storing saved input PCAP directories."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "pcap-subtrace", "config.json")
 
-    tshark_bin = find_tshark()
-    if not tshark_bin:
-        sys.stderr.write("[error] 'tshark' not found in PATH. Install wireshark-cli / tshark / Wireshark.\n")
+
+def load_config(config_path: str) -> Dict[str, Any]:
+    """Load saved configuration JSON, returning defaults if missing."""
+    if not os.path.isfile(config_path):
+        return {"paths": []}
+    try:
+        with open(config_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {"paths": []}
+        paths = data.get("paths", [])
+        if not isinstance(paths, list):
+            paths = []
+        data["paths"] = [str(p) for p in paths if str(p).strip()]
+        return data
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"[warn] Could not read config '{config_path}': {exc}\n")
+        return {"paths": []}
+
+
+def save_config(config_path: str, cfg: Dict[str, Any]) -> None:
+    """Persist configuration JSON to disk."""
+    parent = os.path.dirname(os.path.abspath(config_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(config_path, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+
+
+def normalize_path(path_str: str) -> str:
+    return os.path.abspath(os.path.expanduser(path_str.strip()))
+
+
+def handle_path_management(args: argparse.Namespace, config_path: str) -> bool:
+    """Handle --add-path, --remove-path, --clear-paths, --list-paths. Returns True if any ran."""
+    did_action = bool(args.add_path or args.remove_path or args.clear_paths or args.list_paths)
+    if not did_action:
+        return False
+
+    cfg = load_config(config_path)
+    saved: List[str] = list(cfg.get("paths", []))
+
+    if args.clear_paths:
+        saved = []
+        print("[config] Cleared all saved PCAP paths.")
+
+    for raw_p in args.add_path:
+        norm_p = normalize_path(raw_p)
+        if not os.path.isdir(norm_p):
+            sys.stderr.write(f"[error] Directory does not exist: {norm_p}\n")
+            sys.exit(1)
+        if norm_p not in saved:
+            saved.append(norm_p)
+            print(f"[config] Added path: {norm_p}")
+        else:
+            print(f"[config] Path already saved: {norm_p}")
+
+    for raw_p in args.remove_path:
+        norm_p = normalize_path(raw_p)
+        before = len(saved)
+        saved = [p for p in saved if normalize_path(p) != norm_p and p != raw_p.strip()]
+        if len(saved) < before:
+            print(f"[config] Removed path: {norm_p}")
+        else:
+            print(f"[config] Path not found in config: {norm_p}")
+
+    if args.clear_paths or args.add_path or args.remove_path:
+        cfg["paths"] = saved
+        save_config(config_path, cfg)
+
+    if args.list_paths or args.clear_paths or args.add_path or args.remove_path:
+        print(f"[config] File: {config_path}")
+        if saved:
+            print("[config] Saved PCAP search paths:")
+            for idx, p in enumerate(saved, 1):
+                exists_mark = "" if os.path.isdir(p) else " (missing)"
+                print(f"  {idx}. {p}{exists_mark}")
+        else:
+            print("[config] No PCAP search paths saved.")
+
+    return True
+
+
+def classify_capture_file(filename: str) -> str:
+    """Return 'pcap', 'gz', 'tar_gz', or '' based on filename extension."""
+    low = filename.lower()
+    if low.endswith(TAR_GZ_EXTS):
+        return "tar_gz"
+    if low.endswith(GZ_PCAP_EXTS):
+        return "gz"
+    if low.endswith(PCAP_EXTS):
+        return "pcap"
+    return ""
+
+
+def split_capture_stem_ext(filename: str) -> Tuple[str, str]:
+    """Return (base_stem, pcap_extension) stripping .gz/.tar.gz/.tgz suffixes."""
+    low = filename.lower()
+    for ext in GZ_PCAP_EXTS:
+        if low.endswith(ext):
+            stem = filename[: -len(ext)]
+            pcap_ext = filename[len(stem) : -3]  # strip .gz, preserve original case of .pcap/.pcapng/.cap
+            return stem, pcap_ext.lower()
+    for ext in TAR_GZ_EXTS:
+        if low.endswith(ext):
+            return filename[: -len(ext)], ".pcap"
+    for ext in PCAP_EXTS:
+        if low.endswith(ext):
+            return filename[: -len(ext)], ext
+    stem, ext = os.path.splitext(filename)
+    return stem, ext or ".pcap"
+
+
+def format_mtime(ts: float) -> str:
+    return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def format_size(num_bytes: int) -> str:
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{int(val)} {unit}" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def discover_candidates(
+    search_dirs: List[str],
+    min_mtime: float,
+    recursive: bool,
+) -> List[Tuple[float, str, int, str]]:
+    """Scan directories for capture/archive files with mtime >= min_mtime, sorted nearest-first."""
+    candidates: List[Tuple[float, str, int, str]] = []
+    seen_realpaths: Set[str] = set()
+    unique_dirs: List[str] = []
+    seen_dirs: Set[str] = set()
+
+    for raw_dir in search_dirs:
+        norm_dir = normalize_path(raw_dir)
+        if norm_dir not in seen_dirs:
+            seen_dirs.add(norm_dir)
+            unique_dirs.append(norm_dir)
+
+    for root_dir in unique_dirs:
+        if not os.path.isdir(root_dir):
+            sys.stderr.write(f"[warn] Search path does not exist, skipping: {root_dir}\n")
+            continue
+
+        if recursive:
+            for dirpath, _, filenames in os.walk(root_dir):
+                for fname in filenames:
+                    kind = classify_capture_file(fname)
+                    if not kind:
+                        continue
+                    full_path = os.path.join(dirpath, fname)
+                    real_p = os.path.realpath(full_path)
+                    if real_p in seen_realpaths:
+                        continue
+                    try:
+                        st = os.stat(full_path)
+                    except OSError:
+                        continue
+                    if st.st_mtime >= min_mtime:
+                        seen_realpaths.add(real_p)
+                        candidates.append((st.st_mtime, full_path, st.st_size, kind))
+        else:
+            try:
+                with os.scandir(root_dir) as it:
+                    for entry in it:
+                        if not entry.is_file():
+                            continue
+                        kind = classify_capture_file(entry.name)
+                        if not kind:
+                            continue
+                        real_p = os.path.realpath(entry.path)
+                        if real_p in seen_realpaths:
+                            continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        if st.st_mtime >= min_mtime:
+                            seen_realpaths.add(real_p)
+                            candidates.append((st.st_mtime, entry.path, st.st_size, kind))
+            except OSError as exc:
+                sys.stderr.write(f"[warn] Could not scan '{root_dir}': {exc}\n")
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates
+
+
+def prepare_input_pcap(
+    input_path: str,
+    temp_dir: str,
+    target_ts: Optional[float] = None,
+) -> Tuple[str, str]:
+    """
+    Prepare a readable PCAP file from raw PCAP, .gz, or .tar.gz/.tgz.
+    Returns (local_pcap_path, display_basename_for_output).
+    """
+    kind = classify_capture_file(input_path)
+    base_name = os.path.basename(input_path)
+
+    if kind == "gz":
+        stem, pcap_ext = split_capture_stem_ext(base_name)
+        dest_name = f"{stem}{pcap_ext}"
+        dest_path = os.path.join(temp_dir, dest_name)
+        print(f"[extract] Decompressing gzip: {input_path} -> {dest_path}")
+        with gzip.open(input_path, "rb") as src_f, open(dest_path, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+        return dest_path, dest_name
+
+    if kind == "tar_gz":
+        print(f"[extract] Inspecting archive: {input_path}")
+        with tarfile.open(input_path, "r:gz") as tf:
+            pcap_members = [
+                m for m in tf.getmembers()
+                if m.isfile() and classify_capture_file(os.path.basename(m.name)) == "pcap"
+            ]
+            if not pcap_members:
+                sys.stderr.write(f"[error] No PCAP files found inside archive: {input_path}\n")
+                sys.exit(1)
+
+            chosen = pcap_members[0]
+            if len(pcap_members) > 1:
+                if target_ts is not None:
+                    matching = [m for m in pcap_members if m.mtime >= target_ts]
+                    if matching:
+                        matching.sort(key=lambda m: (m.mtime, m.name))
+                        chosen = matching[0]
+                        print(
+                            f"[extract] Archive contains {len(pcap_members)} PCAPs; "
+                            f"picked nearest (mtime >= date): {chosen.name} "
+                            f"(mtime: {format_mtime(chosen.mtime)}, size: {format_size(chosen.size)})"
+                        )
+                    else:
+                        pcap_members.sort(key=lambda m: (-m.mtime, m.name))
+                        chosen = pcap_members[0]
+                        print(
+                            f"[warn] No archive member has internal mtime >= {format_mtime(target_ts)}; "
+                            f"using newest member: {chosen.name} (mtime: {format_mtime(chosen.mtime)})"
+                        )
+                else:
+                    pcap_members.sort(key=lambda m: (-m.mtime, m.name))
+                    chosen = pcap_members[0]
+                    print(
+                        f"[extract] Archive contains {len(pcap_members)} PCAPs; "
+                        f"picked newest: {chosen.name} (mtime: {format_mtime(chosen.mtime)}). "
+                        f"Pass --date to match a specific timestamp."
+                    )
+            else:
+                print(
+                    f"[extract] Found in archive: {chosen.name} "
+                    f"(mtime: {format_mtime(chosen.mtime)}, size: {format_size(chosen.size)})"
+                )
+
+            member_base = os.path.basename(chosen.name) or "extracted.pcap"
+            dest_path = os.path.join(temp_dir, member_base)
+            src_stream = tf.extractfile(chosen)
+            if src_stream is None:
+                sys.stderr.write(f"[error] Failed to extract '{chosen.name}' from {input_path}\n")
+                sys.exit(1)
+            with src_stream, open(dest_path, "wb") as dst_f:
+                shutil.copyfileobj(src_stream, dst_f, length=1024 * 1024)
+            return dest_path, member_base
+
+    return input_path, base_name
+
+
+def prompt_nonempty(prompt_text: str) -> str:
+    try:
+        return input(prompt_text).strip()
+    except (EOFError, KeyboardInterrupt):
+        sys.stderr.write("\n[info] Cancelled by user.\n")
+        sys.exit(130)
+
+
+def resolve_auto_input(args: argparse.Namespace, config_path: str) -> Tuple[str, float]:
+    """Resolve input capture file via stored/ad-hoc multipaths and nearest mtime >= last message date."""
+    cfg = load_config(config_path)
+    search_dirs: List[str] = list(args.path) if args.path else list(cfg.get("paths", []))
+
+    if not search_dirs:
+        if sys.stdin.isatty():
+            entered = prompt_nonempty(
+                "No PCAP search paths saved. Enter directory path(s) (comma-separated) to search & save: "
+            )
+            raw_dirs = [d.strip() for d in entered.split(",") if d.strip()]
+            if not raw_dirs:
+                sys.stderr.write("[error] No directory paths provided.\n")
+                sys.exit(1)
+            for raw_d in raw_dirs:
+                norm_d = normalize_path(raw_d)
+                if not os.path.isdir(norm_d):
+                    sys.stderr.write(f"[error] Directory does not exist: {norm_d}\n")
+                    sys.exit(1)
+                if norm_d not in search_dirs:
+                    search_dirs.append(norm_d)
+            cfg["paths"] = search_dirs
+            save_config(config_path, cfg)
+            print(f"[config] Saved {len(search_dirs)} path(s) to {config_path}")
+        else:
+            sys.stderr.write(
+                "[error] No PCAP paths configured. Use --add-path <DIR> or pass --path <DIR> (or -i <FILE>).\n"
+            )
+            sys.exit(1)
+
+    date_str = args.msg_date
+    if not date_str:
+        if sys.stdin.isatty():
+            date_str = prompt_nonempty(
+                "Enter date/time of last message in PCAP (YYYY-MM-DD HH:MM:SS or epoch): "
+            )
+        if not date_str:
+            sys.stderr.write("[error] Last message date is required (pass --date or enter interactively).\n")
+            sys.exit(1)
+
+    try:
+        target_ts = parse_timestamp(date_str)
+    except ValueError as exc:
+        sys.stderr.write(f"[error] {exc}\n")
         sys.exit(1)
 
-    if not os.path.isfile(args.input):
-        sys.stderr.write(f"[error] Input file not found: {args.input}\n")
-        sys.exit(1)
+    candidates = discover_candidates(search_dirs, target_ts, args.recursive)
+    if not candidates:
+        sys.stderr.write(
+            f"[info] No PCAP/archive files found with mtime >= {format_mtime(target_ts)} "
+            f"in {len(search_dirs)} path(s) (recursive={args.recursive}).\n"
+        )
+        sys.exit(2)
 
-    output_path = args.output
-    if not output_path:
-        base, ext = os.path.splitext(args.input)
-        output_path = f"{base}_sliced{ext or '.pcap'}"
+    sel_mtime, sel_path, sel_size, _ = candidates[0]
+    print(
+        f"[select] Matched {len(candidates)} file(s) with mtime >= {format_mtime(target_ts)} "
+        f"(recursive={args.recursive})"
+    )
+    print(
+        f"[select] Nearest file: {sel_path} "
+        f"(mtime: {format_mtime(sel_mtime)}, size: {format_size(sel_size)})"
+    )
+    for alt_mtime, alt_path, alt_size, _ in candidates[1:3]:
+        print(
+            f"[select] Next candidate: {alt_path} "
+            f"(mtime: {format_mtime(alt_mtime)}, size: {format_size(alt_size)})"
+        )
+    return sel_path, target_ts
 
-    time_clauses: List[str] = []
-    if args.start_time:
-        t_start = parse_timestamp(args.start_time)
-        time_clauses.append(f"frame.time_epoch >= {t_start:.6f}")
-    if args.end_time:
-        t_end = parse_timestamp(args.end_time)
-        time_clauses.append(f"frame.time_epoch <= {t_end:.6f}")
 
-    queries = parse_queries(args.query)
+def run_subtrace(
+    tshark_bin: str,
+    input_path: str,
+    output_path: str,
+    queries: List[str],
+    time_clauses: List[str],
+    protocols: Optional[str],
+    exclude_tcp_flags: bool,
+    dry_run: bool,
+) -> None:
+    """Execute correlation passes and write the sliced PCAP (or print filter in dry-run)."""
     core_expr = ""
 
     if queries:
         seed_filter = build_seed_filter(queries, time_clauses)
         fields_out = run_tshark(tshark_bin, [
-            "-r", args.input,
+            "-r", input_path,
             "-Y", seed_filter,
             "-T", "fields",
             "-E", "separator=\t",
@@ -346,7 +669,7 @@ def main() -> None:
             if time_clauses:
                 tcap_pre = f"tcap && {' && '.join(time_clauses)}"
             tcap_out = run_tshark(tshark_bin, [
-                "-r", args.input,
+                "-r", input_path,
                 "-Y", tcap_pre,
                 "-T", "fields",
                 "-E", "separator=\t",
@@ -383,7 +706,7 @@ def main() -> None:
             if time_clauses:
                 diam_filter = f"{diam_filter} && {' && '.join(time_clauses)}"
             diam_out = run_tshark(tshark_bin, [
-                "-r", args.input,
+                "-r", input_path,
                 "-Y", diam_filter,
                 "-T", "fields",
                 "-E", "separator=\t",
@@ -408,7 +731,7 @@ def main() -> None:
                 if time_clauses:
                     imsi_filter = f"{imsi_filter} && {' && '.join(time_clauses)}"
                 imsi_out = run_tshark(tshark_bin, [
-                    "-r", args.input,
+                    "-r", input_path,
                     "-Y", imsi_filter,
                     "-T", "fields",
                     "-E", "separator=\t",
@@ -433,7 +756,7 @@ def main() -> None:
             if time_clauses:
                 mmse_filter = f"{mmse_filter} && {' && '.join(time_clauses)}"
             mmse_out = run_tshark(tshark_bin, [
-                "-r", args.input,
+                "-r", input_path,
                 "-Y", mmse_filter,
                 "-T", "fields",
                 "-e", "tcp.stream",
@@ -506,9 +829,9 @@ def main() -> None:
     final_parts: List[str] = []
     if core_expr:
         final_parts.append(core_expr)
-    if args.protocols:
+    if protocols:
         proto_filters: List[str] = []
-        for p in args.protocols.split(","):
+        for p in protocols.split(","):
             p = p.strip().lower()
             if not p:
                 continue
@@ -520,21 +843,170 @@ def main() -> None:
             proto_expr = "(" + " || ".join(proto_filters) + ")" if len(proto_filters) > 1 else proto_filters[0]
             final_parts.append(proto_expr)
     final_parts.extend(time_clauses)
-    if args.exclude_tcp_flags:
+    if exclude_tcp_flags:
         final_parts.append("!tcp.analysis.flags")
 
     final_filter = " && ".join(final_parts)
     print(f"[filter] {final_filter or '<none (full copy)>'}")
 
-    if args.dry_run:
+    if dry_run:
         return
 
-    slice_cmd = ["-r", args.input, "-w", output_path]
+    slice_cmd = ["-r", input_path, "-w", output_path]
     if final_filter:
         slice_cmd.extend(["-Y", final_filter])
 
     run_tshark(tshark_bin, slice_cmd)
     print(f"[done] Sliced PCAP written to: {output_path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="pcap-subtrace",
+        description="Trace and slice a PCAP by MSISDN/IMSI/keyword, time range, protocols, and correlation keys.",
+    )
+    parser.add_argument(
+        "-i", "--input",
+        help="Input .pcap, .pcapng, .cap, .gz, .tar.gz, or .tgz file (omit to auto-discover by --date)",
+    )
+    parser.add_argument("-o", "--output", help="Output sliced PCAP path")
+    parser.add_argument(
+        "-q", "--query",
+        action="append",
+        default=[],
+        help="MSISDN, IMSI, or keyword to trace (repeatable or comma-separated, e.g. -q MSISDN -q IMSI)",
+    )
+    parser.add_argument(
+        "--date", "--msg-date",
+        dest="msg_date",
+        help="Date/time of last message in PCAP (epoch or 'YYYY-MM-DD HH:MM:SS'); picks nearest file with mtime >= date",
+    )
+    parser.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        help="Directory path to search for PCAPs (repeatable; overrides saved paths for this run)",
+    )
+    parser.add_argument(
+        "-R", "--recursive",
+        action="store_true",
+        help="Search configured/--path directories recursively",
+    )
+    parser.add_argument("--config", help="Custom config JSON file path for saved search paths")
+    parser.add_argument(
+        "--add-path",
+        action="append",
+        default=[],
+        help="Save an input PCAP directory path to config (repeatable)",
+    )
+    parser.add_argument(
+        "--remove-path",
+        action="append",
+        default=[],
+        help="Remove a saved input PCAP directory path from config (repeatable)",
+    )
+    parser.add_argument("--list-paths", action="store_true", help="List saved input PCAP directory paths")
+    parser.add_argument("--clear-paths", action="store_true", help="Clear all saved input PCAP directory paths")
+    parser.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="Keep decompressed temporary PCAP files instead of deleting them after slicing",
+    )
+    parser.add_argument("--from", dest="start_time", help="Start time (epoch or 'YYYY-MM-DD HH:MM:SS')")
+    parser.add_argument("--to", dest="end_time", help="End time (epoch or 'YYYY-MM-DD HH:MM:SS')")
+    parser.add_argument(
+        "-p", "--protocols",
+        help="Comma-separated Wireshark protocols to include in output (e.g. radius,mmse,http,diameter)",
+    )
+    parser.add_argument(
+        "--exclude-tcp-flags",
+        action="store_true",
+        help="Exclude TCP analysis flags (!tcp.analysis.flags)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Only print the generated Wireshark display filter without writing output",
+    )
+    args = parser.parse_args()
+
+    config_path = normalize_path(args.config) if args.config else get_default_config_path()
+    managed_paths = handle_path_management(args, config_path)
+    if managed_paths and not args.input and not args.msg_date and not args.query and not args.path:
+        return
+
+    tshark_bin = find_tshark()
+    if not tshark_bin:
+        sys.stderr.write("[error] 'tshark' not found in PATH. Install wireshark-cli / tshark / Wireshark.\n")
+        sys.exit(1)
+
+    auto_mode = not bool(args.input)
+    target_ts: Optional[float] = None
+    if auto_mode:
+        selected_input, target_ts = resolve_auto_input(args, config_path)
+    else:
+        selected_input = args.input
+        if not os.path.isfile(selected_input):
+            sys.stderr.write(f"[error] Input file not found: {selected_input}\n")
+            sys.exit(1)
+        if args.msg_date:
+            try:
+                target_ts = parse_timestamp(args.msg_date)
+            except ValueError as exc:
+                sys.stderr.write(f"[error] {exc}\n")
+                sys.exit(1)
+
+    queries = parse_queries(args.query)
+    if auto_mode and not queries and sys.stdin.isatty():
+        q_input = prompt_nonempty(
+            "Enter MSISDN, IMSI, or keyword to trace (comma-separated, or press Enter for full copy): "
+        )
+        if q_input:
+            queries = parse_queries([q_input])
+
+    time_clauses: List[str] = []
+    if args.start_time:
+        t_start = parse_timestamp(args.start_time)
+        time_clauses.append(f"frame.time_epoch >= {t_start:.6f}")
+    if args.end_time:
+        t_end = parse_timestamp(args.end_time)
+        time_clauses.append(f"frame.time_epoch <= {t_end:.6f}")
+
+    input_kind = classify_capture_file(selected_input)
+    needs_temp = input_kind in ("gz", "tar_gz")
+    temp_dir = tempfile.mkdtemp(prefix="pcap_subtrace_") if needs_temp else ""
+
+    try:
+        if needs_temp:
+            working_input, extracted_name = prepare_input_pcap(selected_input, temp_dir, target_ts=target_ts)
+        else:
+            working_input, extracted_name = selected_input, os.path.basename(selected_input)
+
+        output_path = args.output
+        if not output_path:
+            if auto_mode or needs_temp:
+                stem, ext = split_capture_stem_ext(extracted_name)
+                output_path = os.path.join(os.getcwd(), f"{stem}_sliced{ext}")
+            else:
+                base, ext = os.path.splitext(selected_input)
+                output_path = f"{base}_sliced{ext or '.pcap'}"
+
+        run_subtrace(
+            tshark_bin=tshark_bin,
+            input_path=working_input,
+            output_path=output_path,
+            queries=queries,
+            time_clauses=time_clauses,
+            protocols=args.protocols,
+            exclude_tcp_flags=args.exclude_tcp_flags,
+            dry_run=args.dry_run,
+        )
+    finally:
+        if temp_dir:
+            if args.keep_temp:
+                print(f"[info] Kept temporary extracted files in: {temp_dir}")
+            else:
+                shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
